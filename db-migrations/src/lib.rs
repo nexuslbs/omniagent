@@ -263,10 +263,17 @@ pub async fn run_with_report(pool: &PgPool) -> Result<MigrationReport> {
     Ok(report)
 }
 
+/// Is the marker table present in the schema the data tables live in (the head
+/// of `search_path`)? Deliberately schema-scoped: an unqualified
+/// `to_regclass('schema_migrations')` walks the WHOLE `search_path` and would
+/// silently accept a marker table in a fallback schema (e.g. `public`), which
+/// made a brand-new empty schema look up to date.
 async fn marker_table_exists(pool: &PgPool) -> Result<bool> {
-    let name: Option<String> = sqlx::query_scalar("SELECT to_regclass('schema_migrations')::text")
-        .fetch_one(pool)
-        .await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.%I', current_schema(), 'schema_migrations'))::text",
+    )
+    .fetch_one(pool)
+    .await?;
     Ok(name.is_some())
 }
 
@@ -278,10 +285,17 @@ async fn ensure_marker_table(pool: &PgPool, statements: &mut usize) -> Result<()
 }
 
 async fn load_markers(pool: &PgPool) -> Result<Vec<String>> {
-    let markers: Vec<String> =
-        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY applied_at")
-            .fetch_all(pool)
-            .await?;
+    // Same schema scoping as `marker_table_exists`: read the markers of the
+    // data schema only, never a marker table that happens to sit in a schema
+    // further down `search_path`.
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await?;
+    let markers: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT version FROM \"{schema}\".schema_migrations ORDER BY applied_at"
+    )))
+    .fetch_all(pool)
+    .await?;
     Ok(markers)
 }
 
@@ -459,6 +473,23 @@ async fn apply_schema_tables(pool: &PgPool) -> Result<usize> {
 /// never replays them - that is the whole point of this split.
 async fn legacy_upgrade(pool: &PgPool) -> Result<usize> {
     let mut statements = 0usize;
+
+    // -- Thread/task toolset + thread usage aggregate columns (v0.2.3/v0.4.2) --
+    // Additive and defaulted, so no data migration is needed; they are declared
+    // in the CREATE TABLE statements of this crate and replayed here only for
+    // databases created by an older version (gated by `LEGACY_MARKER`).
+    for alter in [
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS toolset TEXT",
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS toolset TEXT",
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_input_tokens INT DEFAULT 0",
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_cached_tokens INT DEFAULT 0",
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_output_tokens INT DEFAULT 0",
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_reasoning_tokens INT DEFAULT 0",
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS cost DOUBLE PRECISION DEFAULT 0",
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_cost DOUBLE PRECISION DEFAULT 0",
+    ] {
+        exec_sql(pool, alter, &mut statements).await;
+    }
 
     // Data backfills run LAST in this function, after the ALTER statements
     // below have added the columns they read (duration_ms, token_usage,
@@ -1075,21 +1106,39 @@ async fn assert_retention_regression_guards(pool: &PgPool) -> Result<()> {
 }
 
 async fn create_extensions(pool: &PgPool) -> Result<()> {
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-        .execute(pool)
+    // Two properties matter here:
+    //
+    // 1. `SCHEMA public` is explicit. Without it the extension lands in the
+    //    first schema of `search_path`, i.e. in a per-test scratch schema when
+    //    one is pinned; that schema is dropped at the end of the test and would
+    //    take the extension with it, breaking every later run.
+    // 2. `CREATE EXTENSION IF NOT EXISTS` is NOT concurrency safe: two sessions
+    //    can both pass the existence check and then collide on the
+    //    `pg_extension_name_index` unique constraint. The short extension phase
+    //    is therefore serialised with a transaction-scoped advisory lock, so
+    //    concurrent starts (and parallel tests) queue up and the second one
+    //    sees "already exists".
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('omniagent_schema_extensions'))")
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
+        .execute(&mut *tx)
         .await?;
 
     // pgvector is optional: silently skip if not installed
     sqlx::query(
         r#"DO $$ BEGIN
-            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;
         EXCEPTION WHEN OTHERS THEN
             -- vector extension not available, continue without it
         END $$;"#,
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1126,7 +1175,13 @@ async fn create_tables(pool: &PgPool) -> Result<()> {
             schedule_task_id  TEXT,
             parent_id         BIGINT REFERENCES threads(id),
             iterations        INT NOT NULL DEFAULT 0,
-            toolset           TEXT
+            toolset           TEXT,
+            full_input_tokens INT DEFAULT 0,
+            full_cached_tokens INT DEFAULT 0,
+            full_output_tokens INT DEFAULT 0,
+            full_reasoning_tokens INT DEFAULT 0,
+            cost              DOUBLE PRECISION DEFAULT 0,
+            full_cost         DOUBLE PRECISION DEFAULT 0
         );
         "#,
     )
@@ -1182,57 +1237,14 @@ async fn create_tables(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    // ── Toolset column (additive, v0.2.3) ─────────────────────────────────
-    // NULL = the level defines no toolset (previous behavior: all tools
-    // allowed); a value is a toolset id from config/toolsets.yml restricting
-    // the thread / task to that toolset's tools. Nullable + defaulted, so no
-    // data migration is needed.
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS toolset TEXT;")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS toolset TEXT;")
-        .execute(pool)
-        .await
-        .ok();
-
-    // ── Thread usage aggregate columns (v0.4.2) ──────────────────────────
-    // full_* and cost: sums over the thread's usage array items (tool-call
-    // `_meta.usage` + the omniagent's own LLM-call entries), min-clamped
-    // against the omniagent bare totals; populated at thread end exactly like
-    // input_tokens / cached_tokens / output_tokens are today.
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_input_tokens INT DEFAULT 0;")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_cached_tokens INT DEFAULT 0;")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_output_tokens INT DEFAULT 0;")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query(
-        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_reasoning_tokens INT DEFAULT 0;",
-    )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS cost DOUBLE PRECISION DEFAULT 0;")
-        .execute(pool)
-        .await
-        .ok();
-    // `full_cost` (operator UPDATE 2026-10-02, telegram threads 3916/3917):
-    // `threads.cost` holds the OMNIAGENT-only cost and `full_cost` the FULL
-    // cost (omniagent + external agents/sub-agents). Additive + defaulted, so no
-    // data migration is needed; new threads carry the split.
-    sqlx::query(
-        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS full_cost DOUBLE PRECISION DEFAULT 0;",
-    )
-    .execute(pool)
-    .await
-    .ok();
+    // ── Toolset / thread usage aggregate columns ─────────────────────────
+    // `toolset` (threads, kanban_tasks) and the `threads` usage aggregates
+    // (`full_input_tokens`, `full_cached_tokens`, `full_output_tokens`,
+    // `full_reasoning_tokens`, `cost`, `full_cost`) are part of the CREATE
+    // TABLE statements in this crate, so this declarative phase stays pure
+    // `CREATE ... IF NOT EXISTS`. Databases created by an OLDER version get the
+    // columns from the one-time legacy path (`legacy_upgrade`), which runs at
+    // most once per database - never on every start.
 
     // ── Kanban dependencies ───────────────────────────────────────────────
     sqlx::query(
