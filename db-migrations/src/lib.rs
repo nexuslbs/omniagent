@@ -247,6 +247,15 @@ pub async fn run_with_report(pool: &PgPool) -> Result<MigrationReport> {
     }
 
     statements += apply_schema_indexes(pool).await?;
+
+    // Convergence: a database migrated by an EARLIER build must end with the
+    // same catalog as a fresh install. The legacy `cron_jobs` + `hooks` tables
+    // are not part of the current schema and the seq-0 dedup index must exist
+    // even when the declarative phase ran before it. Gated by the schema
+    // version marker (once per schema version), so it also repairs databases
+    // that already carry LEGACY_MARKER.
+    statements += converge_removed_schema(pool).await?;
+
     record_marker(pool, &version, &mut statements).await?;
 
     report.statements_executed = statements;
@@ -310,18 +319,19 @@ async fn record_marker(pool: &PgPool, version: &str, statements: &mut usize) -> 
     Ok(())
 }
 
-/// Execute one schema statement, counting it. Failures are logged at debug
-/// level and swallowed - the pre-refactor code used `.ok()` for exactly these
-/// optional compatibility statements (e.g. an ALTER on a table that never
-/// existed in this database).
+/// Execute one schema statement that is allowed to be a no-op on some
+/// databases (e.g. a legacy `DROP ... IF EXISTS`). A statement that actually
+/// FAILS is logged at WARN and is NOT counted as executed: a counted statement
+/// must mean "the database accepted this DDL", otherwise the log claims work
+/// it did not do and a missing object goes unnoticed (review thread 6078).
 async fn exec_sql(pool: &PgPool, sql: &'static str, statements: &mut usize) {
-    *statements += 1;
-    if let Err(err) = sqlx::raw_sql(sql).execute(pool).await {
-        tracing::debug!(
-            "[migrations] optional statement skipped: {} ({})",
+    match sqlx::raw_sql(sql).execute(pool).await {
+        Ok(_) => *statements += 1,
+        Err(err) => tracing::warn!(
+            "[migrations] statement FAILED (not counted): {} ({})",
             err,
             sql.lines().next().unwrap_or("").trim()
-        );
+        ),
     }
 }
 
@@ -377,36 +387,11 @@ async fn apply_schema_tables(pool: &PgPool) -> Result<usize> {
     )
     .await;
 
-    // hooks table: mirrors cron_jobs but keyed by event instead of schedule.
-    // NOTE (tasks.yml): definitions now live in {data_dir}/config/tasks.yml
-    // (`hooks:` key); this table is kept dormant for back-compat and is no
-    // longer read for definitions. Hook counters moved to `hook_counters`.
-    exec_sql(
-        pool,
-        r#"
-        CREATE TABLE IF NOT EXISTS hooks (
-            id            TEXT PRIMARY KEY,
-            name          TEXT NOT NULL,
-            event         TEXT NOT NULL,
-            scope         TEXT NOT NULL DEFAULT 'global',
-            target        TEXT,
-            counter       JSONB NOT NULL DEFAULT '{"global": 0}'::jsonb,
-            count         INT  NOT NULL DEFAULT 1,
-            mode          TEXT NOT NULL DEFAULT 'agentic',
-            prompt        TEXT,
-            action_id     TEXT,
-            profile       TEXT,
-            channel_id    TEXT,
-            plan          BOOLEAN NOT NULL DEFAULT false,
-            template      TEXT,
-            enabled       BOOLEAN NOT NULL DEFAULT true,
-            created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-        "#,
-        &mut statements,
-    )
-    .await;
+    // NOTE: the legacy `hooks` table is NOT part of the current schema
+    // (definitions live in {data_dir}/config/tasks.yml). It is dropped by
+    // `converge_removed_schema`; declaring it here re-created it on every
+    // schema-version bump, so an already-migrated database permanently
+    // diverged from a fresh install (review thread 6078, measured).
 
     // hook_counters: runtime hook counter state - one JSON counter per hook
     // key (definitions live in {data_dir}/config/tasks.yml). The counter shape
@@ -550,45 +535,11 @@ async fn legacy_upgrade(pool: &PgPool) -> Result<usize> {
     )
     .await;
 
-    // Idempotent CHECK constraints (event/scope/mode/count value validation).
-    // The event set is EXTENDED over time (terminal lifecycle events), so the
-    // event constraint is DROPPED and RE-ADDED on every start: CREATE ... IF
-    // NOT EXISTS alone would leave an old, narrower constraint in place.
-    exec_sql(
-        pool,
-        r#"
-        ALTER TABLE hooks DROP CONSTRAINT IF EXISTS hooks_event_chk;
-        ALTER TABLE hooks ADD CONSTRAINT hooks_event_chk
-            CHECK (event IN ('thread_started', 'new_message', 'thread_completed',
-                             'thread_interrupted', 'thread_failed', 'thread_skipped',
-                             'thread_merged', 'thread_terminated'));
-        "#,
-        &mut statements,
-    )
-    .await;
-
-    // Idempotent CHECK constraints (scope/mode/count value validation).
-    exec_sql(
-        pool,
-        r#"
-        DO $$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'hooks_scope_chk') THEN
-                ALTER TABLE hooks ADD CONSTRAINT hooks_scope_chk
-                    CHECK (scope IN ('global', 'channel', 'profile'));
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'hooks_mode_chk') THEN
-                ALTER TABLE hooks ADD CONSTRAINT hooks_mode_chk
-                    CHECK (mode IN ('agentic', 'action'));
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'hooks_count_chk') THEN
-                ALTER TABLE hooks ADD CONSTRAINT hooks_count_chk CHECK (count >= 1);
-            END IF;
-        END $$;
-        "#,
-        &mut statements,
-    )
-    .await;
+    // NOTE: the legacy `hooks` table is removed from the current schema, so
+    // no ALTER/constraint step targets it any more (the table is dropped by
+    // `converge_removed_schema`). Keeping those steps here made a fresh
+    // install log failures and hid the fact that the declarative phase kept
+    // re-creating the table (review thread 6078).
 
     // All messages store the time it took to produce (LLM call time for
     // assistant messages, tool execution time for tool results) and the
@@ -638,17 +589,6 @@ async fn legacy_upgrade(pool: &PgPool) -> Result<usize> {
     exec_sql(pool,
         "UPDATE kanban_tasks SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')", &mut statements).await;
 
-    // Add plan column to cron_jobs (dormant table, back-compat only)
-    exec_sql(
-        pool,
-        "ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS plan BOOLEAN NOT NULL DEFAULT false",
-        &mut statements,
-    )
-    .await;
-
-    exec_sql(pool,
-        "UPDATE cron_jobs SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')", &mut statements).await;
-
     // ── Drop legacy planning_mode columns ────────────────────────────────
     // Normalized to the single `plan` bool: the TEXT duplicate is gone from
     // the schema. Order-independent vs the dormant cron_jobs/hooks tables.
@@ -662,20 +602,6 @@ async fn legacy_upgrade(pool: &PgPool) -> Result<usize> {
     exec_sql(
         pool,
         "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS planning_mode",
-        &mut statements,
-    )
-    .await;
-
-    exec_sql(
-        pool,
-        "ALTER TABLE cron_jobs DROP COLUMN IF EXISTS planning_mode",
-        &mut statements,
-    )
-    .await;
-
-    exec_sql(
-        pool,
-        "ALTER TABLE hooks DROP COLUMN IF EXISTS planning_mode",
         &mut statements,
     )
     .await;
@@ -876,14 +802,11 @@ async fn legacy_upgrade(pool: &PgPool) -> Result<usize> {
     );
     // ── Removed tables: cron_jobs + hooks (tasks.yml is now the source) ────
     // Definitions moved to {data_dir}/config/tasks.yml (`schedules:` and
-    // `hooks:` keys); these idempotent DROPs clean up databases created
-    // before the move (safe to run on every startup). Runtime state tables
-    // hook_counters + task_runs are kept.
-    exec_sql(pool, "DROP TABLE IF EXISTS cron_jobs", &mut statements).await;
-
-    exec_sql(pool, "DROP TABLE IF EXISTS hooks", &mut statements).await;
-
-    tracing::info!("[migration] Dropped cron_jobs + hooks (definitions now in config/tasks.yml)");
+    // `hooks:` keys). The idempotent DROPs live in `converge_removed_schema`,
+    // which runs for EVERY database that has not recorded this schema version
+    // - including databases that already carry LEGACY_MARKER - so a database
+    // migrated by an earlier build converges with a fresh install. Runtime
+    // state tables hook_counters + task_runs are kept.
 
     // ── Terminal status invariant ──────────────────────────────────────────
     // Every thread in a terminal status (skipped/completed/failed/interrupted/
@@ -1039,24 +962,21 @@ async fn apply_schema_indexes(pool: &PgPool) -> Result<usize> {
     )
     .await;
 
-    exec_sql(
-        pool,
-        "CREATE INDEX IF NOT EXISTS idx_hooks_enabled_event ON hooks (enabled, event)",
-        &mut statements,
-    )
-    .await;
-
     exec_sql(pool,
         "CREATE INDEX IF NOT EXISTS idx_schedule_runs_task_key ON schedule_runs (task_key, started_at DESC)", &mut statements).await;
 
-    exec_sql(
+    // STRICT: the current schema PROMISES this dedup index. It used to go
+    // through `exec_sql`, which swallowed the error and still counted the
+    // statement as executed, so the index could be missing while the schema
+    // marker said the schema was up to date (dev DB, review thread 6078).
+    exec_sql_strict(
         pool,
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id \
          ON messages (channel_id, external_id) \
          WHERE thread_sequence = 0 AND external_id IS NOT NULL",
         &mut statements,
     )
-    .await;
+    .await?;
 
     // Messages: sub-cause reverse lookup (threads list "merged_into_thread_id":
     // WHERE msg_type='sub_cause' AND original_thread_id = ?). Without it the
@@ -1072,6 +992,62 @@ async fn apply_schema_indexes(pool: &PgPool) -> Result<usize> {
     )
     .await?;
 
+    Ok(statements)
+}
+
+/// Converge a database migrated by an earlier build onto the CURRENT schema:
+/// drop the two removed definition tables (definitions live in
+/// `config/tasks.yml`) and re-assert the messages seq-0 dedup index.
+///
+/// Idempotent and cheap (2 catalog lookups + 1 `CREATE INDEX IF NOT EXISTS`),
+/// and gated by the schema version marker: it runs once per schema version.
+/// It does NOT use a separate marker on purpose - a stale "already converged"
+/// marker would leave a diverged database diverged forever, which is exactly
+/// the bug that made a fresh install and an upgraded database differ (review
+/// thread 6078).
+async fn converge_removed_schema(pool: &PgPool) -> Result<usize> {
+    let mut statements = 0usize;
+
+    exec_sql(pool, "DROP TABLE IF EXISTS cron_jobs", &mut statements).await;
+    exec_sql(pool, "DROP TABLE IF EXISTS hooks", &mut statements).await;
+
+    exec_sql_strict(
+        pool,
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id \
+         ON messages (channel_id, external_id) \
+         WHERE thread_sequence = 0 AND external_id IS NOT NULL",
+        &mut statements,
+    )
+    .await?;
+
+    // Belt and braces: a `CREATE ... IF NOT EXISTS` cannot report success for
+    // an object that an earlier phase dropped, and this verifies the promise
+    // instead of trusting the statement counter.
+    let present: Option<String> = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.%I', current_schema(), 'uq_messages_seq0_external_id'))::text",
+    )
+    .fetch_one(pool)
+    .await?;
+    if present.is_none() {
+        anyhow::bail!(
+            "schema convergence: uq_messages_seq0_external_id is missing after CREATE UNIQUE INDEX"
+        );
+    }
+
+    for table in ["cron_jobs", "hooks"] {
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT to_regclass(format('%I.%I', current_schema(), $1))::text")
+                .bind(table)
+                .fetch_one(pool)
+                .await?;
+        if existing.is_some() {
+            anyhow::bail!("schema convergence: legacy table {table} still exists");
+        }
+    }
+
+    tracing::info!(
+        "[migrations] convergence: cron_jobs + hooks absent, uq_messages_seq0_external_id present"
+    );
     Ok(statements)
 }
 
@@ -1278,37 +1254,10 @@ async fn create_tables(pool: &PgPool) -> Result<()> {
     .await?;
 
     // ── Cron jobs ─────────────────────────────────────────────────────────
-    // NOTE (tasks.yml): definitions now live in {data_dir}/config/tasks.yml
-    // (`schedules:` key); this table is kept dormant for back-compat and is
-    // no longer read for definitions. Cadence bookkeeping moved to `task_runs`.
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS cron_jobs (
-            id                TEXT PRIMARY KEY,
-            name              TEXT NOT NULL,
-            schedule          TEXT NOT NULL,
-            prompt            TEXT NOT NULL DEFAULT '',
-            skills            TEXT DEFAULT '[]',
-            enabled           BOOLEAN DEFAULT true,
-            last_run_at       TIMESTAMP WITH TIME ZONE,
-            next_run_at       TIMESTAMP WITH TIME ZONE,
-            created_at        TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-            updated_at        TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-            mode              TEXT NOT NULL DEFAULT 'agentic',
-            direct_task_type  TEXT DEFAULT NULL,
-            active            BOOLEAN NOT NULL DEFAULT true,
-            channel_id        TEXT,
-            profile           TEXT,
-            running           BOOLEAN NOT NULL DEFAULT false,
-            action_id         TEXT,
-            silent            BOOLEAN NOT NULL DEFAULT false,
-            template          TEXT DEFAULT '',
-            plan              BOOLEAN NOT NULL DEFAULT false
-        );
-        "#,
-    )
-    .execute(pool)
-    .await?;
+    // NOTE: the legacy `cron_jobs` table is NOT part of the current schema
+    // (definitions live in {data_dir}/config/tasks.yml). It is dropped by
+    // `converge_removed_schema`; declaring it here re-created it on every
+    // schema-version bump (review thread 6078, measured).
 
     // ── Summaries ─────────────────────────────────────────────────────────
     sqlx::query(
@@ -2511,5 +2460,173 @@ mod tests {
         );
 
         drop_scratch(pool, &schema).await;
+    }
+
+    /// Catalog fingerprint of the scratch schema: every table, column, index
+    /// and constraint, sorted, with the scratch schema name stripped (the two
+    /// scratch schemas differ only in their name). This is the acceptance
+    /// measurement: a fresh install and an already-migrated database must
+    /// produce exactly the same lines.
+    async fn catalog_snapshot(pool: &sqlx::PgPool) -> Vec<String> {
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(pool)
+            .await
+            .expect("current_schema");
+
+        let mut rows: Vec<String> = Vec::new();
+
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT 'table:' || table_name FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("catalog tables");
+        rows.extend(tables);
+
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT 'column:' || table_name || '.' || column_name || ':' || data_type \
+                    || ':' || is_nullable \
+             FROM information_schema.columns WHERE table_schema = current_schema()",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("catalog columns");
+        rows.extend(columns);
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT 'index:' || indexname || ':' || indexdef \
+             FROM pg_indexes WHERE schemaname = current_schema()",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("catalog indexes");
+        rows.extend(indexes);
+
+        let constraints: Vec<String> = sqlx::query_scalar(
+            "SELECT 'constraint:' || cl.relname || '.' || c.conname || ':' || c.contype::text \
+             FROM pg_constraint c JOIN pg_class cl ON cl.oid = c.conrelid \
+             WHERE cl.relnamespace = current_schema()::regnamespace",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("catalog constraints");
+        rows.extend(constraints);
+
+        // The index definitions embed the schema name; drop it so the two
+        // scratch schemas are comparable.
+        let prefix = format!("{schema}.");
+        let mut rows: Vec<String> = rows
+            .into_iter()
+            .map(|row| row.replace(&prefix, ""))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Acceptance (review thread 6078): a database migrated by an EARLIER build
+    /// - schema version marker present, LEGACY_MARKER present, the two removed
+    /// tables re-created, the dedup index dropped - must converge to the exact
+    /// same catalog as a fresh install on the next start. The previous code
+    /// re-created `cron_jobs` + `hooks` on every version bump and swallowed the
+    /// failed dedup index, so the two catalogs differed by 2 tables, 37
+    /// columns, 2 indexes, 2 constraints and 1 missing unique index.
+    #[tokio::test]
+    async fn already_migrated_database_converges_to_fresh_catalog() {
+        let Some((fresh, fresh_schema)) = scratch_schema("fresh").await else {
+            return;
+        };
+        let Some((upgraded, upgraded_schema)) = scratch_schema("upgraded").await else {
+            drop_scratch(fresh, &fresh_schema).await;
+            return;
+        };
+
+        // (a) fresh install from empty.
+        let first = super::run_with_report(&fresh).await.expect("fresh run");
+        assert!(!first.schema_current, "fresh run must apply the schema");
+        let fresh_catalog = catalog_snapshot(&fresh).await;
+
+        // (b) a database migrated by an earlier build: run once, then reproduce
+        // exactly the divergence that build left behind (declarative phase
+        // re-created both removed tables, dedup index absent) while KEEPING the
+        // legacy marker - the state of the dev DB and of every production DB
+        // after a version bump.
+        super::run_with_report(&upgraded)
+            .await
+            .expect("baseline run");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS hooks (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+             event TEXT NOT NULL)",
+        )
+        .execute(&upgraded)
+        .await
+        .expect("recreate legacy hooks");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS cron_jobs (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+             schedule TEXT NOT NULL)",
+        )
+        .execute(&upgraded)
+        .await
+        .expect("recreate legacy cron_jobs");
+        sqlx::query("DROP INDEX IF EXISTS uq_messages_seq0_external_id")
+            .execute(&upgraded)
+            .await
+            .expect("drop dedup index");
+        // A NEW binary carries a new schema version; the legacy marker stays.
+        sqlx::query("DELETE FROM schema_migrations WHERE version <> $1")
+            .bind(super::LEGACY_MARKER)
+            .execute(&upgraded)
+            .await
+            .expect("forget the schema version, keep the legacy marker");
+
+        let second = super::run_with_report(&upgraded)
+            .await
+            .expect("convergence run");
+        assert!(!second.schema_current, "the new schema version must apply");
+        assert!(
+            !second.legacy_upgrade_ran,
+            "a database that already carries the legacy marker must skip the legacy path"
+        );
+
+        // The removed tables are gone and the promised dedup index exists.
+        let legacy_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name IN ('cron_jobs', 'hooks')",
+        )
+        .fetch_one(&upgraded)
+        .await
+        .expect("count removed tables");
+        assert_eq!(legacy_tables, 0, "removed tables must be gone");
+        let dedup: Option<String> = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.%I', current_schema(), \
+             'uq_messages_seq0_external_id'))::text",
+        )
+        .fetch_one(&upgraded)
+        .await
+        .expect("dedup index lookup");
+        assert!(
+            dedup.is_some(),
+            "the dedup index must exist after convergence"
+        );
+
+        // THE acceptance gate: identical catalogs, zero differences.
+        let upgraded_catalog = catalog_snapshot(&upgraded).await;
+        let missing: Vec<&String> = fresh_catalog
+            .iter()
+            .filter(|line| !upgraded_catalog.contains(*line))
+            .collect();
+        let extra: Vec<&String> = upgraded_catalog
+            .iter()
+            .filter(|line| !fresh_catalog.contains(*line))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "a fresh install and an upgraded database must have identical catalogs\n\
+             missing in upgraded: {missing:#?}\n\
+             extra in upgraded: {extra:#?}"
+        );
+
+        drop_scratch(fresh, &fresh_schema).await;
+        drop_scratch(upgraded, &upgraded_schema).await;
     }
 }
