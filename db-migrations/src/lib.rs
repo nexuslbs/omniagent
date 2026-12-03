@@ -2148,6 +2148,18 @@ async fn backfill_terminal_thread_usage_aggregates(pool: &PgPool) -> Result<()> 
 // tables still exist.
 
 async fn migrate_channels_to_yml(pool: &PgPool) -> Result<()> {
+    // Every statement below names its schema explicitly. The legacy path also
+    // runs against scratch schemas pinned with `search_path = "<scratch>,public"`
+    // (see the tests), and an UNQUALIFIED `DROP INDEX IF EXISTS
+    // uq_messages_seq0_external_id` resolved through that search_path into
+    // `public` on a fresh scratch schema (the index does not exist in the scratch
+    // schema yet), i.e. every `cargo test -p db-migrations` run deleted the LIVE
+    // dedup index and broke the "an up-to-date database executes 0 DDL" fixed
+    // point (reviewer thread 6085).
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await?;
+
     // 1. Drop every FK referencing the channels table (dynamic: works no
     //    matter which dependent tables still exist).
     sqlx::query(
@@ -2156,11 +2168,13 @@ async fn migrate_channels_to_yml(pool: &PgPool) -> Result<()> {
         DECLARE
             r record;
         BEGIN
-            IF to_regclass('public.channels') IS NOT NULL THEN
+            IF to_regclass(format('%I.%I', current_schema(), 'channels')) IS NOT NULL THEN
                 FOR r IN
                     SELECT conname, conrelid::regclass AS tbl
                     FROM pg_constraint
-                    WHERE contype = 'f' AND confrelid = 'channels'::regclass
+                    WHERE contype = 'f'
+                      AND confrelid =
+                          to_regclass(format('%I.%I', current_schema(), 'channels'))
                 LOOP
                     EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', r.tbl, r.conname);
                 END LOOP;
@@ -2182,7 +2196,9 @@ async fn migrate_channels_to_yml(pool: &PgPool) -> Result<()> {
         ("summaries", true),
     ] {
         let not_null_sql = if not_null {
-            format!("\n                    ALTER TABLE {tbl} ALTER COLUMN channel_id SET NOT NULL;")
+            format!(
+                "\n                    ALTER TABLE {schema}.{tbl} ALTER COLUMN channel_id SET NOT NULL;"
+            )
         } else {
             String::new()
         };
@@ -2192,17 +2208,19 @@ async fn migrate_channels_to_yml(pool: &PgPool) -> Result<()> {
             BEGIN
                 IF EXISTS (
                     SELECT 1 FROM information_schema.columns
-                    WHERE table_name = '{tbl}' AND column_name = 'channel_id'
+                    WHERE table_schema = current_schema()
+                      AND table_name = '{tbl}' AND column_name = 'channel_id'
                       AND data_type = 'bigint'
-                ) AND to_regclass('public.channels') IS NOT NULL THEN
-                    ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS channel_name TEXT;
-                    ALTER TABLE {tbl} DISABLE TRIGGER USER;
-                    UPDATE {tbl} SET channel_name = c.name
-                    FROM channels c
-                    WHERE c.id = {tbl}.channel_id;
-                    ALTER TABLE {tbl} ENABLE TRIGGER USER;
-                    ALTER TABLE {tbl} DROP COLUMN channel_id;
-                    ALTER TABLE {tbl} RENAME COLUMN channel_name TO channel_id;{not_null_sql}
+                ) AND to_regclass(format('%I.%I', current_schema(), 'channels'))
+                      IS NOT NULL THEN
+                    ALTER TABLE {schema}.{tbl} ADD COLUMN IF NOT EXISTS channel_name TEXT;
+                    ALTER TABLE {schema}.{tbl} DISABLE TRIGGER USER;
+                    UPDATE {schema}.{tbl} SET channel_name = c.name
+                    FROM {schema}.channels c
+                    WHERE c.id = {schema}.{tbl}.channel_id;
+                    ALTER TABLE {schema}.{tbl} ENABLE TRIGGER USER;
+                    ALTER TABLE {schema}.{tbl} DROP COLUMN channel_id;
+                    ALTER TABLE {schema}.{tbl} RENAME COLUMN channel_name TO channel_id;{not_null_sql}
                 END IF;
             END $$;
             "#
@@ -2213,35 +2231,42 @@ async fn migrate_channels_to_yml(pool: &PgPool) -> Result<()> {
     }
 
     // 3. The channels table itself is gone; channels.yml is the single source.
-    sqlx::query("DROP TABLE IF EXISTS channels")
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS {schema}.channels"
+    )))
+    .execute(pool)
+    .await?;
 
     // 4. Recreate the messages seq-0 dedup index for the TEXT column (the
     //    old BIGINT index was dropped together with the column).
-    sqlx::query("DROP INDEX IF EXISTS uq_messages_seq0_external_id")
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP INDEX IF EXISTS {schema}.uq_messages_seq0_external_id"
+    )))
+    .execute(pool)
+    .await?;
     // Fresh installs have no messages.channel_id yet (it is added by the
     // schema-v5 step later in run()) - ensure it exists first, otherwise
     // the CREATE INDEX below fails with "column channel_id does not exist".
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS channel_id TEXT")
-        .execute(pool)
-        .await?;
-    sqlx::query(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {schema}.messages ADD COLUMN IF NOT EXISTS channel_id TEXT"
+    )))
+    .execute(pool)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id
-        ON messages (channel_id, external_id)
+        ON {schema}.messages (channel_id, external_id)
         WHERE thread_sequence = 0 AND external_id IS NOT NULL
-        "#,
-    )
+        "#
+    )))
     .execute(pool)
     .await?;
 
     // 5. Recreate the threads channel-status index for the TEXT column.
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_threads_channel_status ON threads (channel_id, status)",
-    )
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX IF NOT EXISTS idx_threads_channel_status \
+         ON {schema}.threads (channel_id, status)"
+    )))
     .execute(pool)
     .await?;
 
@@ -2790,6 +2815,130 @@ mod tests {
         assert_eq!(
             again.statements_executed, 0,
             "the repair must happen exactly once (next start is a no-op)"
+        );
+
+        schema.cleanup(pool).await;
+    }
+
+    /// Catalog fingerprint of the FALLBACK schema (`public`) in the SHARED dev
+    /// database. The scratch tests pin `search_path = "<scratch>,public"`, so any
+    /// statement that does not name its schema resolves through `public` as well
+    /// and can mutate the live database.
+    async fn public_catalog_snapshot(pool: &sqlx::PgPool) -> Vec<String> {
+        let mut rows: Vec<String> = Vec::new();
+
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT 'table:' || table_name FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("public tables");
+        rows.extend(tables);
+
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT 'column:' || table_name || '.' || column_name || ':' || data_type \
+                    || ':' || is_nullable \
+             FROM information_schema.columns WHERE table_schema = 'public'",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("public columns");
+        rows.extend(columns);
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT 'index:' || indexname || ':' || indexdef \
+             FROM pg_indexes WHERE schemaname = 'public'",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("public indexes");
+        rows.extend(indexes);
+
+        let constraints: Vec<String> = sqlx::query_scalar(
+            "SELECT 'constraint:' || cl.relname || '.' || c.conname || ':' || c.contype::text \
+             FROM pg_constraint c \
+             JOIN pg_class cl ON cl.oid = c.conrelid \
+             JOIN pg_namespace n ON n.oid = cl.relnamespace \
+             WHERE n.nspname = 'public'",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("public constraints");
+        rows.extend(constraints);
+
+        rows.sort();
+        rows
+    }
+
+    /// Regression (reviewer thread 6085): a migrator run against a SCRATCH
+    /// schema must not mutate the `public` schema of the shared dev database.
+    ///
+    /// The legacy channel block used to run an UNQUALIFIED `DROP INDEX IF EXISTS
+    /// uq_messages_seq0_external_id`. On a fresh scratch schema that index does
+    /// not exist yet (the legacy path runs before `apply_schema_indexes`), so
+    /// PostgreSQL resolved the name through `search_path = "<scratch>,public"`
+    /// and deleted the LIVE `public.uq_messages_seq0_external_id`. Every
+    /// `cargo test -p db-migrations` run thus broke the "an up-to-date database
+    /// executes 0 DDL" fixed point: the next start had to log
+    /// `convergence: repaired 1 statement(s)`. This snapshot assertion is what
+    /// makes the test suite inert, and it is what would have caught the leak.
+    #[tokio::test]
+    async fn scratch_schema_run_leaves_the_public_schema_untouched() {
+        let Some((pool, schema)) = scratch_schema("inert").await else {
+            return;
+        };
+
+        let before = public_catalog_snapshot(&pool).await;
+        let had_live_index = before
+            .iter()
+            .any(|line| line.starts_with("index:uq_messages_seq0_external_id:"));
+
+        // A full first run: declarative schema AND the complete legacy path (the
+        // unqualified DROP lived in the legacy channel block).
+        let report = super::run_with_report(&pool).await.expect("first run");
+        assert!(
+            report.legacy_upgrade_ran,
+            "the legacy path must be exercised by this test"
+        );
+        assert!(
+            !report.schema_current,
+            "a fresh scratch schema is not current"
+        );
+
+        let after = public_catalog_snapshot(&pool).await;
+        assert_eq!(
+            before, after,
+            "a scratch-schema migration run must not change the public schema"
+        );
+
+        // The live dedup index is the exact object the leak used to delete. Only
+        // assert survival when the shared database actually has it (a brand-new
+        // CI database has no omniagent schema in public yet).
+        let live: Option<String> =
+            sqlx::query_scalar("SELECT to_regclass('public.uq_messages_seq0_external_id')::text")
+                .fetch_one(&pool)
+                .await
+                .expect("public dedup index lookup");
+        if had_live_index {
+            assert!(
+                live.is_some(),
+                "the live public dedup index must survive a scratch-schema run"
+            );
+        }
+
+        // The scratch schema did get its own copy of the index, i.e. the legacy
+        // block still does its job.
+        let scratch: Option<String> = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.%I', current_schema(), \
+             'uq_messages_seq0_external_id'))::text",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("scratch dedup index lookup");
+        assert!(
+            scratch.is_some(),
+            "the scratch schema must carry its own dedup index"
         );
 
         schema.cleanup(pool).await;
