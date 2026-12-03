@@ -6,6 +6,9 @@
 //!    version is `<crate version>+<fnv1a64 of this source file>`, so an
 //!    unchanged binary against an already-provisioned database executes ZERO
 //!    statements and logs `[migrations] schema current ...: 0 statements`.
+//!    The convergence assertion (removed tables + the messages dedup index) is
+//!    NOT marker-gated: it runs on every start and costs 0 statements unless
+//!    the catalog is actually diverged.
 //! 2. Only when the marker is missing/outdated does it apply the declarative
 //!    current schema (`CREATE TABLE/INDEX IF NOT EXISTS` - a no-op when the
 //!    object already exists) and, exactly ONCE per database, the `legacy`
@@ -217,11 +220,27 @@ pub async fn run_with_report(pool: &PgPool) -> Result<MigrationReport> {
 
     // Fast path: this exact binary already provisioned this database.
     if applied.iter().any(|recorded| recorded == &version) {
-        report.schema_current = true;
-        tracing::info!(
-            "[migrations] schema current ({}): nothing to do, 0 statements executed",
-            version
-        );
+        // Convergence is NOT marker-gated (see `converge_removed_schema`): the
+        // version marker hashes this source file, so an orchestration fix can
+        // carry the SAME fingerprint as the build that left a database
+        // diverged, and a gated convergence would never repair it (tester
+        // thread 6080: the dev DB kept the `cc80d49` marker while the dedup
+        // index was missing). A converged database executes 0 statements here.
+        statements += converge_removed_schema(pool).await?;
+        report.statements_executed = statements;
+        report.schema_current = statements == 0;
+        if statements == 0 {
+            tracing::info!(
+                "[migrations] schema current ({}): nothing to do, 0 statements executed",
+                version
+            );
+        } else {
+            tracing::warn!(
+                "[migrations] schema current ({}), convergence repaired {} statement(s)",
+                version,
+                statements
+            );
+        }
         return Ok(report);
     }
 
@@ -251,9 +270,9 @@ pub async fn run_with_report(pool: &PgPool) -> Result<MigrationReport> {
     // Convergence: a database migrated by an EARLIER build must end with the
     // same catalog as a fresh install. The legacy `cron_jobs` + `hooks` tables
     // are not part of the current schema and the seq-0 dedup index must exist
-    // even when the declarative phase ran before it. Gated by the schema
-    // version marker (once per schema version), so it also repairs databases
-    // that already carry LEGACY_MARKER.
+    // even when the declarative phase ran before it. It runs on EVERY start
+    // (also on the marker fast path above), so it also repairs databases that
+    // already carry LEGACY_MARKER and a same-fingerprint schema version.
     statements += converge_removed_schema(pool).await?;
 
     record_marker(pool, &version, &mut statements).await?;
@@ -995,59 +1014,78 @@ async fn apply_schema_indexes(pool: &PgPool) -> Result<usize> {
     Ok(statements)
 }
 
+/// Is `name` a relation (table / index / view) in the schema the data tables
+/// live in? `to_regclass` with an explicit schema, so a same-named object in a
+/// schema further down `search_path` is never mistaken for this one.
+async fn relation_exists(pool: &PgPool, name: &str) -> Result<bool> {
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass(format('%I.%I', current_schema(), $1))::text")
+            .bind(name)
+            .fetch_one(pool)
+            .await?;
+    Ok(existing.is_some())
+}
+
 /// Converge a database migrated by an earlier build onto the CURRENT schema:
 /// drop the two removed definition tables (definitions live in
 /// `config/tasks.yml`) and re-assert the messages seq-0 dedup index.
 ///
-/// Idempotent and cheap (2 catalog lookups + 1 `CREATE INDEX IF NOT EXISTS`),
-/// and gated by the schema version marker: it runs once per schema version.
-/// It does NOT use a separate marker on purpose - a stale "already converged"
-/// marker would leave a diverged database diverged forever, which is exactly
-/// the bug that made a fresh install and an upgraded database differ (review
+/// Idempotent and cheap, and it runs on EVERY start - it is NOT gated by the
+/// schema version marker. The version marker hashes this source file, so an
+/// orchestration fix can carry the SAME fingerprint as the build that left a
+/// database diverged: the dev DB kept its `0.1.0+cc80d49...` marker while the
+/// dedup index was missing, and a gated convergence reported "schema current,
+/// 0 statements" forever (tester thread 6080). A separate "already converged"
+/// marker has the same failure mode and is deliberately not used (review
 /// thread 6078).
+///
+/// Every statement is guarded by a catalog lookup, so a database that is
+/// already converged executes ZERO statements and the "0 statements on an
+/// up-to-date DB" promise still holds.
 async fn converge_removed_schema(pool: &PgPool) -> Result<usize> {
     let mut statements = 0usize;
 
-    exec_sql(pool, "DROP TABLE IF EXISTS cron_jobs", &mut statements).await;
-    exec_sql(pool, "DROP TABLE IF EXISTS hooks", &mut statements).await;
+    if relation_exists(pool, "cron_jobs").await? {
+        exec_sql(pool, "DROP TABLE IF EXISTS cron_jobs", &mut statements).await;
+    }
+    if relation_exists(pool, "hooks").await? {
+        exec_sql(pool, "DROP TABLE IF EXISTS hooks", &mut statements).await;
+    }
 
-    exec_sql_strict(
-        pool,
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id \
-         ON messages (channel_id, external_id) \
-         WHERE thread_sequence = 0 AND external_id IS NOT NULL",
-        &mut statements,
-    )
-    .await?;
+    if !relation_exists(pool, "uq_messages_seq0_external_id").await? {
+        exec_sql_strict(
+            pool,
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id \
+             ON messages (channel_id, external_id) \
+             WHERE thread_sequence = 0 AND external_id IS NOT NULL",
+            &mut statements,
+        )
+        .await?;
+    }
 
     // Belt and braces: a `CREATE ... IF NOT EXISTS` cannot report success for
     // an object that an earlier phase dropped, and this verifies the promise
     // instead of trusting the statement counter.
-    let present: Option<String> = sqlx::query_scalar(
-        "SELECT to_regclass(format('%I.%I', current_schema(), 'uq_messages_seq0_external_id'))::text",
-    )
-    .fetch_one(pool)
-    .await?;
-    if present.is_none() {
+    if !relation_exists(pool, "uq_messages_seq0_external_id").await? {
         anyhow::bail!(
             "schema convergence: uq_messages_seq0_external_id is missing after CREATE UNIQUE INDEX"
         );
     }
-
     for table in ["cron_jobs", "hooks"] {
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT to_regclass(format('%I.%I', current_schema(), $1))::text")
-                .bind(table)
-                .fetch_one(pool)
-                .await?;
-        if existing.is_some() {
+        if relation_exists(pool, table).await? {
             anyhow::bail!("schema convergence: legacy table {table} still exists");
         }
     }
 
-    tracing::info!(
-        "[migrations] convergence: cron_jobs + hooks absent, uq_messages_seq0_external_id present"
-    );
+    if statements == 0 {
+        tracing::debug!("[migrations] convergence: schema already converged (0 statements)");
+    } else {
+        tracing::info!(
+            "[migrations] convergence: repaired {} statement(s) (cron_jobs + hooks absent, \
+             uq_messages_seq0_external_id present)",
+            statements
+        );
+    }
     Ok(statements)
 }
 
@@ -2303,7 +2341,12 @@ mod tests {
     /// A scratch schema in the dev database, so the destructive migration tests
     /// never touch real tables. Returns None (test skipped) when DATABASE_URL
     /// is absent, e.g. on a checkout without a dev database.
-    async fn scratch_schema(tag: &str) -> Option<(sqlx::PgPool, String)> {
+    ///
+    /// The returned [`ScratchSchema`] guard drops the schema on `Drop` as well,
+    /// i.e. also when a test panics: a failed run must not leave `mig_test_*`
+    /// schemas behind in the SHARED dev database (tester thread 6080 found
+    /// `mig_test_fresh_504` / `mig_test_upgraded_504` left behind).
+    async fn scratch_schema(tag: &str) -> Option<(sqlx::PgPool, ScratchSchema)> {
         let url = match std::env::var("DATABASE_URL") {
             Ok(url) if !url.trim().is_empty() => url,
             _ => {
@@ -2313,17 +2356,18 @@ mod tests {
         };
         use std::str::FromStr;
         let schema = format!("mig_test_{}_{}", tag, std::process::id());
+        let guard = ScratchSchema {
+            url: url.clone(),
+            schema: schema.clone(),
+            cleaned: false,
+        };
         let admin = sqlx::PgPool::connect(&url).await.expect("connect dev db");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA IF EXISTS {schema} CASCADE"
-        )))
-        .execute(&admin)
-        .await
-        .ok();
+        guard.drop_schema(&admin).await;
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .expect("create scratch schema");
+        admin.close().await;
         let options = sqlx::postgres::PgConnectOptions::from_str(&url)
             .expect("parse DATABASE_URL")
             .options([("search_path", format!("{schema},public"))]);
@@ -2335,20 +2379,68 @@ mod tests {
             .await
             .expect("current_schema");
         assert_eq!(current, schema, "pool must be pinned to the scratch schema");
-        Some((pool, schema))
+        Some((pool, guard))
     }
 
-    async fn drop_scratch(pool: sqlx::PgPool, schema: &str) {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-        pool.close().await;
-        if let Ok(admin) = sqlx::PgPool::connect(&url).await {
+    /// Panic-safe owner of a scratch schema name. The green path calls
+    /// [`ScratchSchema::cleanup`]; a panic drops the guard and the `Drop` impl
+    /// removes the schema from a separate thread (`Drop` cannot await).
+    struct ScratchSchema {
+        url: String,
+        schema: String,
+        cleaned: bool,
+    }
+
+    impl ScratchSchema {
+        async fn drop_schema(&self, admin: &sqlx::PgPool) {
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP SCHEMA IF EXISTS {schema} CASCADE"
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
             )))
-            .execute(&admin)
+            .execute(admin)
             .await
             .ok();
-            admin.close().await;
+        }
+
+        /// Deterministic cleanup on the green path: close the pool, then drop.
+        async fn cleanup(mut self, pool: sqlx::PgPool) {
+            pool.close().await;
+            if let Ok(admin) = sqlx::PgPool::connect(&self.url).await {
+                self.drop_schema(&admin).await;
+                admin.close().await;
+            }
+            self.cleaned = true;
+        }
+    }
+
+    impl Drop for ScratchSchema {
+        fn drop(&mut self) {
+            if self.cleaned {
+                return;
+            }
+            let url = self.url.clone();
+            let schema = self.schema.clone();
+            let _ = std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(_) => return,
+                };
+                rt.block_on(async move {
+                    if let Ok(admin) = sqlx::PgPool::connect(&url).await {
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP SCHEMA IF EXISTS {schema} CASCADE"
+                        )))
+                        .execute(&admin)
+                        .await
+                        .ok();
+                        admin.close().await;
+                    }
+                });
+            })
+            .join();
         }
     }
 
@@ -2417,7 +2509,7 @@ mod tests {
         assert!(column_count(&pool, "threads", "id").await > 0);
         assert!(column_count(&pool, "messages", "id").await > 0);
 
-        drop_scratch(pool, &schema).await;
+        schema.cleanup(pool).await;
     }
 
     /// Acceptance: an out-of-date table (a column the legacy path adds is
@@ -2459,7 +2551,7 @@ mod tests {
             "the repair must happen exactly once (next start is a no-op)"
         );
 
-        drop_scratch(pool, &schema).await;
+        schema.cleanup(pool).await;
     }
 
     /// Catalog fingerprint of the scratch schema: every table, column, index
@@ -2537,7 +2629,7 @@ mod tests {
             return;
         };
         let Some((upgraded, upgraded_schema)) = scratch_schema("upgraded").await else {
-            drop_scratch(fresh, &fresh_schema).await;
+            fresh_schema.cleanup(fresh).await;
             return;
         };
 
@@ -2626,7 +2718,80 @@ mod tests {
              extra in upgraded: {extra:#?}"
         );
 
-        drop_scratch(fresh, &fresh_schema).await;
-        drop_scratch(upgraded, &upgraded_schema).await;
+        fresh_schema.cleanup(fresh).await;
+        upgraded_schema.cleanup(upgraded).await;
+    }
+
+    /// Regression (tester thread 6080): a database that already carries THIS
+    /// binary's version marker but diverged - legacy tables back, dedup index
+    /// missing - must still be repaired by the next start. The version marker
+    /// hashes the schema text, so an orchestration fix shares the fingerprint
+    /// of the build that diverged the database; gating convergence on the
+    /// marker made the divergence permanent (fresh install vs dev DB differed
+    /// by exactly the missing UNIQUE index). After the repair the next start
+    /// is a no-op again.
+    #[tokio::test]
+    async fn current_marker_does_not_mask_a_diverged_schema() {
+        let Some((pool, schema)) = scratch_schema("marker").await else {
+            return;
+        };
+
+        let first = super::run_with_report(&pool).await.expect("initial run");
+        assert!(!first.schema_current, "fresh run must apply the schema");
+        let marker = first.version.clone();
+
+        // Exactly the state of the dev DB after a version bump by an earlier
+        // build: this binary's marker is recorded, the catalog is diverged.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS hooks (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+             event TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("recreate legacy hooks");
+        sqlx::query("DROP INDEX IF EXISTS uq_messages_seq0_external_id")
+            .execute(&pool)
+            .await
+            .expect("drop dedup index");
+
+        let repaired = super::run_with_report(&pool).await.expect("repair run");
+        assert_eq!(repaired.version, marker, "the marker must stay recorded");
+        assert!(
+            !repaired.schema_current,
+            "a diverged catalog must not be reported as current"
+        );
+        assert!(
+            repaired.statements_executed > 0,
+            "convergence must count the statements it executed"
+        );
+        assert!(!repaired.legacy_upgrade_ran);
+        let dedup: Option<String> = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.%I', current_schema(), \
+             'uq_messages_seq0_external_id'))::text",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("dedup index lookup");
+        assert!(
+            dedup.is_some(),
+            "the dedup index must be created even when the version marker is current"
+        );
+        let legacy_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name IN ('cron_jobs', 'hooks')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count legacy tables");
+        assert_eq!(legacy_tables, 0, "the legacy table must be dropped again");
+
+        let again = super::run_with_report(&pool).await.expect("third run");
+        assert!(again.schema_current, "the converged schema must be current");
+        assert_eq!(
+            again.statements_executed, 0,
+            "the repair must happen exactly once (next start is a no-op)"
+        );
+
+        schema.cleanup(pool).await;
     }
 }
