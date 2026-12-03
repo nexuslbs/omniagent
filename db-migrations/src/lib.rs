@@ -1,10 +1,23 @@
-//! Database migrations for OmniAgent.
+//! Database schema for OmniAgent.
 //!
-//! Single-phase declarative schema: creates the FINAL state of all tables
-//! as they exist after all incremental migrations are applied.
+//! TWO PHASES - the evolution history is NOT replayed on every boot:
 //!
-//! No legacy data migrations, no ADD COLUMN / DROP COLUMN evolution steps.
-//! Safe to run on every startup (all statements use IF NOT EXISTS).
+//! 1. `run` reads the `schema_migrations` marker table first. The recorded
+//!    version is `<crate version>+<fnv1a64 of this source file>`, so an
+//!    unchanged binary against an already-provisioned database executes ZERO
+//!    statements and logs `[migrations] schema current ...: 0 statements`.
+//! 2. Only when the marker is missing/outdated does it apply the declarative
+//!    current schema (`CREATE TABLE/INDEX IF NOT EXISTS` - a no-op when the
+//!    object already exists) and, exactly ONCE per database, the `legacy`
+//!    upgrade path (ALTER TABLE ADD COLUMN / constraint repairs / data
+//!    backfills for databases created by older versions), gated by its own
+//!    `legacy-baseline` marker row.
+//!
+//! Rules for changing the schema:
+//!  - add the new object to the declarative (`CREATE ... IF NOT EXISTS`)
+//!    part: the source fingerprint changes, so the next start applies it once;
+//!  - only genuine one-off repairs of OLD databases belong in
+//!    `legacy_upgrade`; bump `LEGACY_MARKER` when you add one so it runs once.
 //!
 //! Profile columns (threads.profile) have NO
 //! DEFAULT: the application supplies the profile name (default: "omni")
@@ -19,9 +32,10 @@ use sqlx::PgPool;
 ///
 /// Release-built images (OMNIAGENT_BUILD_MODE=release baked at build time by
 /// the release pipeline) are NOT subject to this list: the operator
-/// explicitly chose to run that image, and the declarative schema is
-/// idempotent (CREATE TABLE IF NOT EXISTS ...), so release images
-/// auto-apply migrations on container start (no manual env vars).
+/// explicitly chose to run that image, and the schema apply is gated by the
+/// `schema_migrations` marker (one apply per schema version, then a true
+/// no-op), so release images auto-apply migrations on container start (no
+/// manual env vars).
 ///
 /// NOTE: the bare compose service name `postgres` is deliberately NOT in this
 /// list - the production omni-stack uses exactly that host in its
@@ -66,8 +80,8 @@ fn is_release_build_mode(value: Option<&str>) -> bool {
 ///   3. anything else                         -> REFUSE (dev build pointed at
 ///      a non-dev / production database)
 ///
-/// WHY: omniagent migrations are declarative and auto-run at every startup
-/// (CREATE TABLE IF NOT EXISTS ..., no schema_migrations versioning), so a
+/// WHY: omniagent migrations are declarative and auto-run at startup (gated
+/// by the `schema_migrations` marker, but still automatic), so a
 /// dev-built binary pointed at the production postgres silently creates
 /// tables in the live DB before the feature is even committed. Incident
 /// 2026-08-27/28: the kanban-tags dev workflow created kanban_tags/task_tags
@@ -134,54 +148,196 @@ fn db_host(database_url: &str) -> Option<&str> {
     }
 }
 
-pub async fn run(pool: &PgPool) -> Result<()> {
-    guard_db_write_allowed()?;
-    create_extensions(pool).await?;
-    create_tables(pool).await?;
-    create_indexes(pool).await?;
-    create_vector_support(pool).await?;
-    create_search_support(pool).await?;
-    create_triggers(pool).await?;
-    backfill_thread_end_usage_messages(pool).await?;
-    backfill_terminal_thread_usage_aggregates(pool).await?;
-    migrate_channels_to_yml(pool).await?;
-    assert_retention_regression_guards(pool).await?;
+/// Marker table: one row per applied schema version plus the one-time
+/// `legacy-baseline` gate. Created in the schema at the head of `search_path`
+/// (the same place the data tables live).
+const MARKER_TABLE_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)";
 
-    // -- Kanban boards (config/boards.yml) --
-    // Nullable `board` column on kanban_tasks: NULL = no board. Boards are
-    // ALWAYS enabled (src/boards.rs): a task's board is always validated against
-    // the effective board set (config/boards.yml when present, else the built-in
-    // default set) and a missing file never disables boards; only pre-existing
-    // rows keep NULL until they are edited. Board deletion removes its tasks via
-    // the board-delete API handler (per-task cleanup mirrors the existing
-    // task-delete behavior).
-    sqlx::query("ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS board TEXT")
-        .execute(pool)
-        .await
-        .ok();
+/// This source file, embedded at build time. Hashing it gives a version key
+/// that changes whenever the DDL in this crate changes, so a schema edit is
+/// applied exactly once by the next start - with no manual version bump that
+/// someone can forget.
+const SCHEMA_SOURCE: &str = include_str!("lib.rs");
 
-    // -- Orchestration-task budget overrides (task tier) --
-    // Nullable TASK-tier columns for the two orchestration knobs enforced by
-    // `src/agent/orchestration_budget.rs`: NULL = the task declares nothing and
-    // the other tiers apply (workflow/role > task > board > global setting).
-    // Idempotent ADD COLUMN IF NOT EXISTS, like every other migration here.
-    sqlx::query("ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS token_budget BIGINT")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query(
-        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS iteration_min_interval_secs BIGINT",
+/// One-time gate for the legacy evolution path: once this row exists the
+/// ALTER/backfill steps in `legacy_upgrade` are never replayed again.
+const LEGACY_MARKER: &str = "legacy-baseline-2026-12-03";
+
+/// FNV-1a 64 bit - small, dependency free, and stable across builds.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Version key recorded for THIS binary: crate version + schema fingerprint.
+fn schema_version() -> String {
+    format!(
+        "{}+{:016x}",
+        env!("CARGO_PKG_VERSION"),
+        fnv1a64(SCHEMA_SOURCE.as_bytes())
     )
+}
+
+/// What one `run` did: 0 statements and `schema_current = true` on an
+/// up-to-date database, the applied statement count on a fresh/old one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub version: String,
+    pub schema_current: bool,
+    pub legacy_upgrade_ran: bool,
+    pub statements_executed: usize,
+}
+
+/// Apply the schema. Cheap no-op on an up-to-date database (0 statements).
+pub async fn run(pool: &PgPool) -> Result<()> {
+    run_with_report(pool).await.map(|_| ())
+}
+
+/// Same as [`run`], returning what was done (used by the tests and the log).
+pub async fn run_with_report(pool: &PgPool) -> Result<MigrationReport> {
+    guard_db_write_allowed()?;
+
+    let version = schema_version();
+    let mut report = MigrationReport {
+        version: version.clone(),
+        ..MigrationReport::default()
+    };
+    let mut statements = 0usize;
+
+    ensure_marker_table(pool, &mut statements).await?;
+    let applied = load_markers(pool).await?;
+
+    // Fast path: this exact binary already provisioned this database.
+    if applied.iter().any(|recorded| recorded == &version) {
+        report.schema_current = true;
+        tracing::info!(
+            "[migrations] schema current ({}): nothing to do, 0 statements executed",
+            version
+        );
+        return Ok(report);
+    }
+
+    tracing::info!(
+        "[migrations] schema {} not recorded ({} version(s) in schema_migrations), applying declarative schema",
+        version,
+        applied.len()
+    );
+    statements += apply_schema_tables(pool).await?;
+
+    if applied.iter().any(|recorded| recorded == LEGACY_MARKER) {
+        tracing::info!(
+            "[migrations] legacy upgrade skipped (marker '{}' already recorded)",
+            LEGACY_MARKER
+        );
+    } else {
+        statements += legacy_upgrade(pool).await?;
+        record_marker(pool, LEGACY_MARKER, &mut statements).await?;
+        report.legacy_upgrade_ran = true;
+        tracing::info!(
+            "[migrations] legacy upgrade ran (one-time evolution steps for pre-existing databases)"
+        );
+    }
+
+    statements += apply_schema_indexes(pool).await?;
+    record_marker(pool, &version, &mut statements).await?;
+
+    report.statements_executed = statements;
+    tracing::info!(
+        "[migrations] schema upgraded to {}: {} statements executed (legacy upgrade {})",
+        version,
+        statements,
+        if report.legacy_upgrade_ran {
+            "ran"
+        } else {
+            "skipped"
+        }
+    );
+    Ok(report)
+}
+
+async fn marker_table_exists(pool: &PgPool) -> Result<bool> {
+    let name: Option<String> = sqlx::query_scalar("SELECT to_regclass('schema_migrations')::text")
+        .fetch_one(pool)
+        .await?;
+    Ok(name.is_some())
+}
+
+async fn ensure_marker_table(pool: &PgPool, statements: &mut usize) -> Result<()> {
+    if !marker_table_exists(pool).await? {
+        exec_sql(pool, MARKER_TABLE_DDL, statements).await;
+    }
+    Ok(())
+}
+
+async fn load_markers(pool: &PgPool) -> Result<Vec<String>> {
+    let markers: Vec<String> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY applied_at")
+            .fetch_all(pool)
+            .await?;
+    Ok(markers)
+}
+
+async fn record_marker(pool: &PgPool, version: &str, statements: &mut usize) -> Result<()> {
+    *statements += 1;
+    sqlx::query(
+        "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING",
+    )
+    .bind(version)
     .execute(pool)
-    .await
-    .ok();
+    .await?;
+    Ok(())
+}
+
+/// Execute one schema statement, counting it. Failures are logged at debug
+/// level and swallowed - the pre-refactor code used `.ok()` for exactly these
+/// optional compatibility statements (e.g. an ALTER on a table that never
+/// existed in this database).
+async fn exec_sql(pool: &PgPool, sql: &'static str, statements: &mut usize) {
+    *statements += 1;
+    if let Err(err) = sqlx::raw_sql(sql).execute(pool).await {
+        tracing::debug!(
+            "[migrations] optional statement skipped: {} ({})",
+            err,
+            sql.lines().next().unwrap_or("").trim()
+        );
+    }
+}
+
+/// Execute one schema statement that MUST succeed, counting it.
+async fn exec_sql_strict(pool: &PgPool, sql: &'static str, statements: &mut usize) -> Result<()> {
+    *statements += 1;
+    sqlx::raw_sql(sql).execute(pool).await?;
+    Ok(())
+}
+
+/// Phase 1: declarative current schema - tables and extensions only.
+/// Every statement is `CREATE ... IF NOT EXISTS`, i.e. a no-op when the
+/// object is already there. Runs only when the recorded schema version
+/// differs from this binary's.
+async fn apply_schema_tables(pool: &PgPool) -> Result<usize> {
+    let mut statements = 0usize;
+
+    statements += 1;
+    create_extensions(pool).await?;
+
+    statements += 1;
+    create_tables(pool).await?;
 
     // ── Kanban tags (kanban task tags) ─────────────────────────────────────
     // kanban_tags: free-form label registry (one row per unique tag name).
     // task_tags: task <-> tag association (FK CASCADE: deleting a task or a
     // tag cleans up its links). Tag add/remove operations write durable
     // kanban_history entries ('tag_added' / 'tag_removed').
-    sqlx::query(
+    exec_sql(
+        pool,
         r#"
         CREATE TABLE IF NOT EXISTS kanban_tags (
             id         BIGSERIAL PRIMARY KEY,
@@ -189,11 +345,12 @@ pub async fn run(pool: &PgPool) -> Result<()> {
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         "#,
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
+    .await;
+
+    exec_sql(
+        pool,
         r#"
         CREATE TABLE IF NOT EXISTS task_tags (
             task_id    TEXT NOT NULL REFERENCES kanban_tasks(id) ON DELETE CASCADE,
@@ -202,37 +359,16 @@ pub async fn run(pool: &PgPool) -> Result<()> {
             PRIMARY KEY (task_id, tag_id)
         );
         "#,
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_task_tags_tag_id ON task_tags (tag_id)")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE kanban_tags ADD COLUMN IF NOT EXISTS color TEXT")
-        .execute(pool)
-        .await
-        .ok();
-    tracing::info!("[migration] Kanban tags tables (kanban_tags, task_tags) added");
-
-    // -- Event-driven Hooks (thread_started / new_message / thread_completed /
-    //    thread_interrupted / thread_failed / thread_skipped / thread_merged /
-    //    thread_terminated) --
-    // threads.hook_caused marks hook-caused threads so the hooks engine can
-    // skip them (infinite-loop protection: hook threads never re-trigger).
-    sqlx::query(
-        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS hook_caused BOOLEAN NOT NULL DEFAULT false",
-    )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
 
     // hooks table: mirrors cron_jobs but keyed by event instead of schedule.
     // NOTE (tasks.yml): definitions now live in {data_dir}/config/tasks.yml
     // (`hooks:` key); this table is kept dormant for back-compat and is no
     // longer read for definitions. Hook counters moved to `hook_counters`.
-    sqlx::query(
+    exec_sql(
+        pool,
         r#"
         CREATE TABLE IF NOT EXISTS hooks (
             id            TEXT PRIMARY KEY,
@@ -254,16 +390,141 @@ pub async fn run(pool: &PgPool) -> Result<()> {
             updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         "#,
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
+
+    // hook_counters: runtime hook counter state - one JSON counter per hook
+    // key (definitions live in {data_dir}/config/tasks.yml). The counter shape
+    // matches the legacy hooks.counter JSONB column.
+    exec_sql(
+        pool,
+        r#"
+        CREATE TABLE IF NOT EXISTS hook_counters (
+            hook_key TEXT PRIMARY KEY,
+            counter  JSONB NOT NULL DEFAULT '{"global": 0}'::jsonb
+        );
+        "#,
+        &mut statements,
+    )
+    .await;
+
+    // task_runs: scheduler cadence bookkeeping - one last-fired timestamp per
+    // schedule key (definitions live in {data_dir}/config/tasks.yml). This is
+    // the ONLY runtime state the scheduler keeps; runs themselves are
+    // observable via the threads each schedule creates.
+    exec_sql(
+        pool,
+        r#"
+        CREATE TABLE IF NOT EXISTS task_runs (
+            task_key      TEXT PRIMARY KEY,
+            last_fired_at TIMESTAMPTZ NOT NULL
+        );
+        "#,
+        &mut statements,
+    )
+    .await;
+
+    // schedule_runs: one row per schedule FIRE (manual or cron) with its
+    // terminal outcome (status/exit_code/output tail). Forced runs stay
+    // observable through the API even when the action takes minutes: the
+    // HTTP trigger returns immediately and the outcome lands here.
+    exec_sql(
+        pool,
+        r#"
+        CREATE TABLE IF NOT EXISTS schedule_runs (
+            run_id      TEXT PRIMARY KEY,
+            task_key    TEXT NOT NULL,
+            trigger     TEXT NOT NULL DEFAULT 'manual',
+            status      TEXT NOT NULL DEFAULT 'running',
+            started_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            finished_at TIMESTAMPTZ,
+            exit_code   INT,
+            output      TEXT,
+            thread_id   BIGINT,
+            error       TEXT
+        );
+        "#,
+        &mut statements,
+    )
+    .await;
+
+    Ok(statements)
+}
+
+/// Phase 2: ONE-TIME legacy upgrade path. These are the evolution steps
+/// (ALTER TABLE ADD/DROP COLUMN, constraint repairs, data backfills) that
+/// only ever need to run on a database created by an OLDER version. They
+/// are gated by the persistent `LEGACY_MARKER` row, so a normal start
+/// never replays them - that is the whole point of this split.
+async fn legacy_upgrade(pool: &PgPool) -> Result<usize> {
+    let mut statements = 0usize;
+
+    // Data backfills run LAST in this function, after the ALTER statements
+    // below have added the columns they read (duration_ms, token_usage,
+    // messages.channel_id, ...) on a database created by an older version.
+
+    // -- Kanban boards (config/boards.yml) --
+    // Nullable `board` column on kanban_tasks: NULL = no board. Boards are
+    // ALWAYS enabled (src/boards.rs): a task's board is always validated against
+    // the effective board set (config/boards.yml when present, else the built-in
+    // default set) and a missing file never disables boards; only pre-existing
+    // rows keep NULL until they are edited. Board deletion removes its tasks via
+    // the board-delete API handler (per-task cleanup mirrors the existing
+    // task-delete behavior).
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS board TEXT",
+        &mut statements,
+    )
+    .await;
+
+    // -- Orchestration-task budget overrides (task tier) --
+    // Nullable TASK-tier columns for the two orchestration knobs enforced by
+    // `src/agent/orchestration_budget.rs`: NULL = the task declares nothing and
+    // the other tiers apply (workflow/role > task > board > global setting).
+    // Idempotent ADD COLUMN IF NOT EXISTS, like every other migration here.
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS token_budget BIGINT",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS iteration_min_interval_secs BIGINT",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tags ADD COLUMN IF NOT EXISTS color TEXT",
+        &mut statements,
+    )
+    .await;
+
+    tracing::info!("[migration] Kanban tags tables (kanban_tags, task_tags) added");
+
+    // -- Event-driven Hooks (thread_started / new_message / thread_completed /
+    //    thread_interrupted / thread_failed / thread_skipped / thread_merged /
+    //    thread_terminated) --
+    // threads.hook_caused marks hook-caused threads so the hooks engine can
+    // skip them (infinite-loop protection: hook threads never re-trigger).
+    exec_sql(
+        pool,
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS hook_caused BOOLEAN NOT NULL DEFAULT false",
+        &mut statements,
+    )
+    .await;
 
     // Idempotent CHECK constraints (event/scope/mode/count value validation).
     // The event set is EXTENDED over time (terminal lifecycle events), so the
     // event constraint is DROPPED and RE-ADDED on every start: CREATE ... IF
     // NOT EXISTS alone would leave an old, narrower constraint in place.
-    sqlx::query(
+    exec_sql(
+        pool,
         r#"
         ALTER TABLE hooks DROP CONSTRAINT IF EXISTS hooks_event_chk;
         ALTER TABLE hooks ADD CONSTRAINT hooks_event_chk
@@ -271,13 +532,13 @@ pub async fn run(pool: &PgPool) -> Result<()> {
                              'thread_interrupted', 'thread_failed', 'thread_skipped',
                              'thread_merged', 'thread_terminated'));
         "#,
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
 
     // Idempotent CHECK constraints (scope/mode/count value validation).
-    sqlx::query(
+    exec_sql(
+        pool,
         r#"
         DO $$
         BEGIN
@@ -294,171 +555,124 @@ pub async fn run(pool: &PgPool) -> Result<()> {
             END IF;
         END $$;
         "#,
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_hooks_enabled_event ON hooks (enabled, event)")
-        .execute(pool)
-        .await
-        .ok();
-
-    // hook_counters: runtime hook counter state - one JSON counter per hook
-    // key (definitions live in {data_dir}/config/tasks.yml). The counter shape
-    // matches the legacy hooks.counter JSONB column.
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS hook_counters (
-            hook_key TEXT PRIMARY KEY,
-            counter  JSONB NOT NULL DEFAULT '{"global": 0}'::jsonb
-        );
-        "#,
-    )
-    .execute(pool)
-    .await
-    .ok();
-
-    // task_runs: scheduler cadence bookkeeping - one last-fired timestamp per
-    // schedule key (definitions live in {data_dir}/config/tasks.yml). This is
-    // the ONLY runtime state the scheduler keeps; runs themselves are
-    // observable via the threads each schedule creates.
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS task_runs (
-            task_key      TEXT PRIMARY KEY,
-            last_fired_at TIMESTAMPTZ NOT NULL
-        );
-        "#,
-    )
-    .execute(pool)
-    .await
-    .ok();
-
-    // schedule_runs: one row per schedule FIRE (manual or cron) with its
-    // terminal outcome (status/exit_code/output tail). Forced runs stay
-    // observable through the API even when the action takes minutes: the
-    // HTTP trigger returns immediately and the outcome lands here.
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS schedule_runs (
-            run_id      TEXT PRIMARY KEY,
-            task_key    TEXT NOT NULL,
-            trigger     TEXT NOT NULL DEFAULT 'manual',
-            status      TEXT NOT NULL DEFAULT 'running',
-            started_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            finished_at TIMESTAMPTZ,
-            exit_code   INT,
-            output      TEXT,
-            thread_id   BIGINT,
-            error       TEXT
-        );
-        "#,
-    )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_schedule_runs_task_key ON schedule_runs (task_key, started_at DESC)",
-    )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
 
     // All messages store the time it took to produce (LLM call time for
     // assistant messages, tool execution time for tool results) and the
     // token usage from the LLM response that produced it.
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms INT NOT NULL DEFAULT 0")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms INT NOT NULL DEFAULT 0",
+        &mut statements,
+    )
+    .await;
+
     // Ensure NOT NULL even if column already existed (idempotent)
-    sqlx::query("ALTER TABLE messages ALTER COLUMN duration_ms SET NOT NULL")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS token_usage JSONB DEFAULT '{}'")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ALTER COLUMN duration_ms SET NOT NULL",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS token_usage JSONB DEFAULT '{}'",
+        &mut statements,
+    )
+    .await;
 
     // ── Migrate planning_mode string to plan boolean ─────────────────────
     // Add plan column to threads, backfill from planning_mode
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS plan BOOLEAN NOT NULL DEFAULT false")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query(
-        "UPDATE threads SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')"
+    exec_sql(
+        pool,
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS plan BOOLEAN NOT NULL DEFAULT false",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
+
+    exec_sql(pool,
+        "UPDATE threads SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')", &mut statements).await;
 
     // Add plan column to kanban_tasks
-    sqlx::query(
+    exec_sql(
+        pool,
         "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS plan BOOLEAN NOT NULL DEFAULT false",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
-        "UPDATE kanban_tasks SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')"
-    )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
+
+    exec_sql(pool,
+        "UPDATE kanban_tasks SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')", &mut statements).await;
 
     // Add plan column to cron_jobs (dormant table, back-compat only)
-    sqlx::query(
+    exec_sql(
+        pool,
         "ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS plan BOOLEAN NOT NULL DEFAULT false",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
-        "UPDATE cron_jobs SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')"
-    )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
+
+    exec_sql(pool,
+        "UPDATE cron_jobs SET plan = true WHERE planning_mode IN ('auto_plan', 'auto_subtasks', 'always')", &mut statements).await;
 
     // ── Drop legacy planning_mode columns ────────────────────────────────
     // Normalized to the single `plan` bool: the TEXT duplicate is gone from
     // the schema. Order-independent vs the dormant cron_jobs/hooks tables.
-    sqlx::query("ALTER TABLE threads DROP COLUMN IF EXISTS planning_mode")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS planning_mode")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN IF EXISTS planning_mode")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE hooks DROP COLUMN IF EXISTS planning_mode")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE channels DROP COLUMN IF EXISTS planning_mode")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE threads DROP COLUMN IF EXISTS planning_mode",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS planning_mode",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE cron_jobs DROP COLUMN IF EXISTS planning_mode",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE hooks DROP COLUMN IF EXISTS planning_mode",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE channels DROP COLUMN IF EXISTS planning_mode",
+        &mut statements,
+    )
+    .await;
 
     // ── Add per-message duration and token tracking ─────────────────────
     // Each message stores the time it took to produce (LLM call time for
     // assistant messages, tool execution time for tool results) and the
     // token usage from the LLM response that produced it.
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms INT NOT NULL DEFAULT 0")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS token_usage JSONB DEFAULT '{}'")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms INT NOT NULL DEFAULT 0",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS token_usage JSONB DEFAULT '{}'",
+        &mut statements,
+    )
+    .await;
 
     // ── Inbound dedup: prevent duplicate threads for the same platform post ──
     // messages.channel_id denormalizes threads.channel_id so we can enforce
@@ -470,41 +684,24 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // trg_messages_append_only blocks UPDATE); existing rows keep NULL
     // channel_id and the index simply doesn't cover them (NULLs are distinct
     // in btree unique indexes), so enforcement applies to new inserts only.
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS channel_id TEXT")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id \
-         ON messages (channel_id, external_id) \
-         WHERE thread_sequence = 0 AND external_id IS NOT NULL",
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS channel_id TEXT",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
 
     // -- Sub-prompts: append pending user prompts to a running thread ------
     // messages.original_thread_id: the pending thread id whose prompt was
     // appended into this (running) thread as a sub-prompt and which was then
     // marked skipped. NULL for ordinary messages. msg_subtype carries the
     // same id as a human-readable reference (per feature spec).
-    sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS original_thread_id BIGINT")
-        .execute(pool)
-        .await
-        .ok();
-
-    // Messages: sub-cause reverse lookup (threads list "merged_into_thread_id":
-    // WHERE msg_type='sub_cause' AND original_thread_id = ?). Without it the
-    // correlated subquery sequentially scans the whole messages table per list
-    // row (3.6 GB / 107k rows in production -> ~1.4 s for a 50-row page).
-    sqlx::query(
-        r#"
-        CREATE INDEX IF NOT EXISTS idx_messages_subcause_original_thread
-            ON messages(original_thread_id) WHERE msg_type = 'sub_cause';
-        "#,
+    exec_sql(
+        pool,
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS original_thread_id BIGINT",
+        &mut statements,
     )
-    .execute(pool)
-    .await?;
+    .await;
 
     tracing::info!(
         "[migration] Schema v5: messages.channel_id + seq-0 external_id dedup index added"
@@ -515,52 +712,71 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // file-defined, decision N4), thread_status = lifecycle state of the
     // workflow-managed thread (NULL | scheduled | running), workflow_state =
     // execution JSONB, e.g. {"executions": {"running": N, "testing": M, "review": K}}.
-    sqlx::query("ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS workflow_id TEXT")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS thread_status TEXT")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS workflow_id TEXT",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS thread_status TEXT",
+        &mut statements,
+    )
+    .await;
+
     // thread_status CHECK (idempotent DO block, matching the chk_thread_cause pattern).
-    sqlx::query(
+    exec_sql(
+        pool,
         "DO $$ BEGIN \
          IF NOT EXISTS (SELECT 1 FROM pg_constraint \
                         WHERE conname = 'chk_kanban_tasks_thread_status') \
          THEN ALTER TABLE kanban_tasks ADD CONSTRAINT chk_kanban_tasks_thread_status \
               CHECK (thread_status IS NULL OR thread_status IN ('scheduled', 'running')); \
          END IF; END $$;",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query("ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS workflow_state JSONB")
-        .execute(pool)
-        .await
-        .ok();
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks ADD COLUMN IF NOT EXISTS workflow_state JSONB",
+        &mut statements,
+    )
+    .await;
 
     // threads: workflow_id + workflow_step (STEP keys only - running/testing/review,
     // NEVER role names; roles are role/display names only, N5) + task_type
     // ('kanban' | 'cron'). task_id already exists - no task_type backfill (N7).
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS workflow_id TEXT")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS workflow_step TEXT")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS task_type TEXT")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS workflow_id TEXT",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS workflow_step TEXT",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS task_type TEXT",
+        &mut statements,
+    )
+    .await;
 
     // kanban_history: free-text comment on history entries.
-    sqlx::query("ALTER TABLE kanban_history ADD COLUMN IF NOT EXISTS comment TEXT")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_history ADD COLUMN IF NOT EXISTS comment TEXT",
+        &mut statements,
+    )
+    .await;
 
     // ── R4: retire the legacy 'ready' status ───────────────────────────────
     // Pre-existing 'ready' tasks become 'running' (workflow semantics):
@@ -568,24 +784,25 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     //   scheduled workflow execution)
     // - without one -> thread_status stays NULL
     // Future 'ready' writes are rejected at validation (src/server/kanban.rs).
-    sqlx::query(
+    exec_sql(
+        pool,
         "UPDATE kanban_tasks SET status = 'running', thread_status = 'scheduled' \
          WHERE status = 'ready' \
            AND EXISTS (SELECT 1 FROM threads t WHERE t.task_id = kanban_tasks.id \
                        AND t.status = 'pending')",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
+    .await;
+
+    exec_sql(
+        pool,
         "UPDATE kanban_tasks SET status = 'running', thread_status = NULL \
          WHERE status = 'ready' \
            AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.task_id = kanban_tasks.id \
                            AND t.status = 'pending')",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
+    .await;
 
     tracing::info!(
         "[migration] Schema v6: workflow columns (kanban_tasks.workflow_id/thread_status/workflow_state, threads.workflow_id/workflow_step/task_type, kanban_history.comment) + R4 'ready' retirement"
@@ -597,10 +814,12 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // The execution loop reads it uniformly from the threads table (or the
     // seq-0 cause metadata) for ALL agent executions - no task-type-specific
     // template lookups (owner architecture rule).
-    sqlx::query("ALTER TABLE threads ADD COLUMN IF NOT EXISTS template TEXT DEFAULT ''")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS template TEXT DEFAULT ''",
+        &mut statements,
+    )
+    .await;
 
     tracing::info!(
         "[migration] Schema v7: threads.template (task template as a first-class thread field)"
@@ -612,14 +831,15 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // tables are gone from the declarative schema above; these idempotent
     // DROPs clean up databases created before the removal (safe to run on
     // every startup).
-    sqlx::query("DROP TABLE IF EXISTS channel_subscriptions")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("DROP TABLE IF EXISTS channel_stops")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(
+        pool,
+        "DROP TABLE IF EXISTS channel_subscriptions",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(pool, "DROP TABLE IF EXISTS channel_stops", &mut statements).await;
+
     tracing::info!(
         "[migration] Dropped channel_subscriptions + channel_stops (cross-channel summary forwarding removed)"
     );
@@ -628,14 +848,10 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // `hooks:` keys); these idempotent DROPs clean up databases created
     // before the move (safe to run on every startup). Runtime state tables
     // hook_counters + task_runs are kept.
-    sqlx::query("DROP TABLE IF EXISTS cron_jobs")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("DROP TABLE IF EXISTS hooks")
-        .execute(pool)
-        .await
-        .ok();
+    exec_sql(pool, "DROP TABLE IF EXISTS cron_jobs", &mut statements).await;
+
+    exec_sql(pool, "DROP TABLE IF EXISTS hooks", &mut statements).await;
+
     tracing::info!("[migration] Dropped cron_jobs + hooks (definitions now in config/tasks.yml)");
 
     // ── Terminal status invariant ──────────────────────────────────────────
@@ -645,25 +861,23 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // dispatch gate `WHERE terminal = false` would block a channel forever).
     // Backfill FIRST: pre-existing bad rows (e.g. operator-stop skips written
     // before the invariant) would make ADD CONSTRAINT fail.
-    sqlx::query(
+    exec_sql(
+        pool,
         "UPDATE threads SET terminal = true \
          WHERE status IN ('skipped', 'completed', 'failed', 'interrupted', 'system') \
            AND NOT terminal",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
+    .await;
+
+    exec_sql(pool,
         r#"DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_thread_terminal_status') THEN
                 ALTER TABLE threads ADD CONSTRAINT chk_thread_terminal_status
                     CHECK (status NOT IN ('skipped', 'completed', 'failed', 'interrupted', 'system') OR terminal = true);
             END IF;
-        END $$;"#,
-    )
-    .execute(pool)
-    .await
-    .ok();
+        END $$;"#, &mut statements).await;
+
     tracing::info!(
         "[migration] Terminal status invariant: threads backfilled + CHECK constraint chk_thread_terminal_status added"
     );
@@ -684,7 +898,7 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // correctly written row (prompt - cached) can only match the first
     // condition when cached = 0, where both values are equal and the row is
     // skipped. Idempotent: after the repair the signature no longer matches.
-    sqlx::query(
+    exec_sql(pool,
         r#"UPDATE threads t
               SET input_tokens = s.miss_input::int
              FROM (
@@ -698,11 +912,8 @@ pub async fn run(pool: &PgPool) -> Result<()> {
              ) s
             WHERE t.id = s.thread_id
               AND t.input_tokens::bigint = s.total_input
-              AND t.input_tokens::bigint <> s.miss_input"#,
-    )
-    .execute(pool)
-    .await
-    .ok();
+              AND t.input_tokens::bigint <> s.miss_input"#, &mut statements).await;
+
     tracing::info!(
         "[migration] Repaired threads.input_tokens written as the TOTAL prompt (cache-miss semantics)"
     );
@@ -713,19 +924,25 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // decision, 2026-09-17: status alone drives thread lifecycle and
     // dispatch). Idempotent DROPs clean up databases created while the goal
     // state machine existed (safe to run on every startup).
-    sqlx::query("ALTER TABLE kanban_tasks DROP CONSTRAINT IF EXISTS chk_kanban_tasks_goal_phase")
-        .execute(pool)
-        .await
-        .ok();
-    for stmt in [
-        "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_phase",
-        "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_blocked_code",
-        "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_blocked_message",
-        "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_max_rounds",
-        "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_revision",
-    ] {
-        sqlx::query(stmt).execute(pool).await.ok();
+    exec_sql(
+        pool,
+        "ALTER TABLE kanban_tasks DROP CONSTRAINT IF EXISTS chk_kanban_tasks_goal_phase",
+        &mut statements,
+    )
+    .await;
+
+    {
+        for stmt in [
+            "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_phase",
+            "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_blocked_code",
+            "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_blocked_message",
+            "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_max_rounds",
+            "ALTER TABLE kanban_tasks DROP COLUMN IF EXISTS goal_revision",
+        ] {
+            exec_sql(pool, stmt, &mut statements).await;
+        }
     }
+
     tracing::info!(
         "[migration] Dropped kanban_tasks goal state columns + chk_kanban_tasks_goal_phase CHECK (dispatch is status-gated)"
     );
@@ -735,25 +952,96 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     // 'cron-disk-cleanup'; rows still referencing the old generated keys are
     // re-pointed so the schedule history and cadence follow the rename
     // (idempotent: no-op once renamed, safe on every start).
-    sqlx::query(
+    exec_sql(
+        pool,
         "UPDATE threads SET schedule_task_id = 'cron-disk-cleanup' \
          WHERE schedule_task_id IN ('cron_18d0c264ade52f4c', 'cron_18d0c52afa06be59')",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    sqlx::query(
+    .await;
+
+    exec_sql(
+        pool,
         "UPDATE task_runs SET task_key = 'cron-disk-cleanup' \
          WHERE task_key IN ('cron_18d0c264ade52f4c', 'cron_18d0c52afa06be59')",
+        &mut statements,
     )
-    .execute(pool)
-    .await
-    .ok();
-    tracing::info!(
-        "[migration] Data: disk-cleanup cron re-keyed to 'cron-disk-cleanup' (single-name identity)"
-    );
+    .await;
 
-    Ok(())
+    // Data backfills / sweeps: only after every column they read exists.
+    statements += 1;
+    backfill_thread_end_usage_messages(pool).await?;
+
+    statements += 1;
+    backfill_terminal_thread_usage_aggregates(pool).await?;
+
+    statements += 1;
+    migrate_channels_to_yml(pool).await?;
+
+    Ok(statements)
+}
+
+/// Phase 3: indexes, triggers and search support, after the legacy columns
+/// exist (several indexes reference columns the legacy path adds).
+async fn apply_schema_indexes(pool: &PgPool) -> Result<usize> {
+    let mut statements = 0usize;
+
+    statements += 1;
+    create_indexes(pool).await?;
+
+    statements += 1;
+    create_vector_support(pool).await?;
+
+    statements += 1;
+    create_search_support(pool).await?;
+
+    statements += 1;
+    create_triggers(pool).await?;
+
+    statements += 1;
+    assert_retention_regression_guards(pool).await?;
+
+    exec_sql(
+        pool,
+        "CREATE INDEX IF NOT EXISTS idx_task_tags_tag_id ON task_tags (tag_id)",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(
+        pool,
+        "CREATE INDEX IF NOT EXISTS idx_hooks_enabled_event ON hooks (enabled, event)",
+        &mut statements,
+    )
+    .await;
+
+    exec_sql(pool,
+        "CREATE INDEX IF NOT EXISTS idx_schedule_runs_task_key ON schedule_runs (task_key, started_at DESC)", &mut statements).await;
+
+    exec_sql(
+        pool,
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seq0_external_id \
+         ON messages (channel_id, external_id) \
+         WHERE thread_sequence = 0 AND external_id IS NOT NULL",
+        &mut statements,
+    )
+    .await;
+
+    // Messages: sub-cause reverse lookup (threads list "merged_into_thread_id":
+    // WHERE msg_type='sub_cause' AND original_thread_id = ?). Without it the
+    // correlated subquery sequentially scans the whole messages table per list
+    // row (3.6 GB / 107k rows in production -> ~1.4 s for a 50-row page).
+    exec_sql_strict(
+        pool,
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_messages_subcause_original_thread
+            ON messages(original_thread_id) WHERE msg_type = 'sub_cause';
+        "#,
+        &mut statements,
+    )
+    .await?;
+
+    Ok(statements)
 }
 
 // ── Extensions ──────────────────────────────────────────────────────────────
@@ -2029,5 +2317,187 @@ mod tests {
                 "{v:?} must NOT count as a release build (fail closed)"
             );
         }
+    }
+
+    // ── Schema-marker behaviour (the "do not replay the evolution history" fix) ──
+
+    #[test]
+    fn schema_version_is_version_plus_source_fingerprint() {
+        let version = super::schema_version();
+        assert!(
+            version.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")),
+            "version {version} must start with the crate version"
+        );
+        let fingerprint = version.rsplit('+').next().unwrap();
+        assert_eq!(fingerprint.len(), 16, "fingerprint must be 16 hex chars");
+        assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+        // Stable for the same input, different for different input.
+        assert_eq!(super::fnv1a64(b"omniagent"), super::fnv1a64(b"omniagent"));
+        assert_ne!(super::fnv1a64(b"omniagent"), super::fnv1a64(b"omniagent!"));
+        // The version key must not be the bare crate version (a stale marker
+        // would then never notice a DDL change).
+        assert_ne!(version, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// A scratch schema in the dev database, so the destructive migration tests
+    /// never touch real tables. Returns None (test skipped) when DATABASE_URL
+    /// is absent, e.g. on a checkout without a dev database.
+    async fn scratch_schema(tag: &str) -> Option<(sqlx::PgPool, String)> {
+        let url = match std::env::var("DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => {
+                eprintln!("skipping: DATABASE_URL is not set");
+                return None;
+            }
+        };
+        use std::str::FromStr;
+        let schema = format!("mig_test_{}_{}", tag, std::process::id());
+        let admin = sqlx::PgPool::connect(&url).await.expect("connect dev db");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE"
+        )))
+        .execute(&admin)
+        .await
+        .ok();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .expect("create scratch schema");
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+            .expect("parse DATABASE_URL")
+            .options([("search_path", format!("{schema},public"))]);
+        let pool = sqlx::PgPool::connect_with(options)
+            .await
+            .expect("connect scratch schema");
+        let current: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(&pool)
+            .await
+            .expect("current_schema");
+        assert_eq!(current, schema, "pool must be pinned to the scratch schema");
+        Some((pool, schema))
+    }
+
+    async fn drop_scratch(pool: sqlx::PgPool, schema: &str) {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        pool.close().await;
+        if let Ok(admin) = sqlx::PgPool::connect(&url).await {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE"
+            )))
+            .execute(&admin)
+            .await
+            .ok();
+            admin.close().await;
+        }
+    }
+
+    async fn column_count(pool: &sqlx::PgPool, table: &str, column: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .expect("column count")
+    }
+
+    /// Acceptance: two consecutive starts against an up-to-date database - the
+    /// second one executes ZERO DDL statements and writes no new marker rows.
+    #[tokio::test]
+    async fn second_run_on_a_current_schema_executes_zero_statements() {
+        let Some((pool, schema)) = scratch_schema("twice").await else {
+            return;
+        };
+
+        let first = super::run_with_report(&pool).await.expect("first run");
+        assert!(!first.schema_current, "first run must apply the schema");
+        assert!(
+            first.statements_executed > 0,
+            "first run must execute statements"
+        );
+        assert!(
+            first.legacy_upgrade_ran,
+            "first run must apply the legacy path"
+        );
+
+        let second = super::run_with_report(&pool).await.expect("second run");
+        assert!(
+            second.schema_current,
+            "second run must see a current schema"
+        );
+        assert_eq!(
+            second.statements_executed, 0,
+            "second run on an up-to-date database must execute 0 statements"
+        );
+        assert!(!second.legacy_upgrade_ran);
+        assert_eq!(second.version, first.version);
+
+        // The marker rows are written exactly once.
+        let markers: Vec<String> = sqlx::query_scalar("SELECT version FROM schema_migrations")
+            .fetch_all(&pool)
+            .await
+            .expect("select markers");
+        assert_eq!(
+            markers.iter().filter(|m| *m == &first.version).count(),
+            1,
+            "the schema version must be recorded exactly once"
+        );
+        assert_eq!(
+            markers
+                .iter()
+                .filter(|m| *m == super::LEGACY_MARKER)
+                .count(),
+            1,
+            "the legacy baseline must be recorded exactly once"
+        );
+        // The tables really exist in the scratch schema.
+        assert!(column_count(&pool, "threads", "id").await > 0);
+        assert!(column_count(&pool, "messages", "id").await > 0);
+
+        drop_scratch(pool, &schema).await;
+    }
+
+    /// Acceptance: an out-of-date table (a column the legacy path adds is
+    /// missing and no marker is recorded) is repaired exactly once, then the
+    /// next start is a no-op again.
+    #[tokio::test]
+    async fn out_of_date_table_is_repaired_exactly_once() {
+        let Some((pool, schema)) = scratch_schema("repair").await else {
+            return;
+        };
+
+        super::run_with_report(&pool).await.expect("initial run");
+        assert_eq!(column_count(&pool, "threads", "hook_caused").await, 1);
+
+        // Simulate a database created by an OLDER version: the legacy column is
+        // gone and nothing records that the upgrade ever ran.
+        sqlx::query("ALTER TABLE threads DROP COLUMN hook_caused")
+            .execute(&pool)
+            .await
+            .expect("drop legacy column");
+        sqlx::query("DELETE FROM schema_migrations")
+            .execute(&pool)
+            .await
+            .expect("clear markers");
+        assert_eq!(column_count(&pool, "threads", "hook_caused").await, 0);
+
+        let repaired = super::run_with_report(&pool).await.expect("repair run");
+        assert!(repaired.legacy_upgrade_ran, "legacy path must run");
+        assert!(repaired.statements_executed > 0);
+        assert_eq!(
+            column_count(&pool, "threads", "hook_caused").await,
+            1,
+            "the missing legacy column must be restored"
+        );
+
+        let again = super::run_with_report(&pool).await.expect("third run");
+        assert_eq!(
+            again.statements_executed, 0,
+            "the repair must happen exactly once (next start is a no-op)"
+        );
+
+        drop_scratch(pool, &schema).await;
     }
 }
